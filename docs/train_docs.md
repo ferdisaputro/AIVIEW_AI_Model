@@ -143,14 +143,16 @@ float16-storage run still trains in float32.
 
 `mean` / `std` computed **over the train split only**, `axis=(0, 1)` in float64,
 i.e. one scalar mean and std per feature dimension (`feat_dim` values), with
-`std += 1e-8` to avoid divide-by-zero. Applied in place to train and val (and
-test when enabled), then persisted to
-`app_prediction/models/norm_stats_{mod}.json`.
+`std += 1e-8` to avoid divide-by-zero. These stats are embedded as the first
+`tf.keras.layers.Normalization` layer of the model (`variance = std**2`), so the
+saved `.keras` file accepts raw features and normalizes internally. They are also
+persisted to `app_prediction/models/norm_stats_{mod}.json`.
 
-Train-only stats prevent leakage; exporting them is what allows
-`personality_detector.py` to normalize live features identically. That module can
-also recompute the same stats itself (`compute_norm_stats`) if the JSON is
-missing.
+Train-only stats prevent leakage; embedding them in the model graph means
+`personality_detector.py` can feed raw extracted features directly. The JSON is
+kept for inspection and as a fallback for legacy models without a normalization
+layer; that module can also recompute the stats itself (`compute_norm_stats`) if
+the JSON is missing.
 
 ### 4.6 Batching
 
@@ -169,6 +171,7 @@ Streaming from the in-memory array avoids Keras copying the whole tensor set.
 
 ```
 Input(seq, feat)
+  -> Normalization(mean, variance)                         # embedded train stats
   -> Bidirectional(LSTM(hidden=64))     -> (None, 128)      # concat fwd + bwd
   -> Dropout(0.3)
   -> Dense(64, relu)
@@ -179,12 +182,14 @@ Input(seq, feat)
 Compile: `Adam(learning_rate=1e-4, weight_decay=1e-5)`, `loss="mse"`,
 `metrics=["mae"]`.
 
-Parameter counts (`4*h*(feat+h+1)` per LSTM direction, doubled for bidirectional):
+Parameter counts (`4*h*(feat+h+1)` per LSTM direction, doubled for bidirectional).
+The `Normalization` layer adds `2*feat_dim` non-trainable values (mean and
+variance):
 
-| Modality | LSTM | Dense(64) | Head | Total |
-|---|---|---|---|---|
-| audio | 98,816 | 8,256 | 325 | **107,397** (~420 KB) |
-| visual | 2,130,432 | 8,256 | 325 | **2,139,013** |
+| Modality | LSTM | Dense(64) | Head | Trainable total | Norm (non-trainable) |
+|---|---|---|---|---|---|
+| audio | 98,816 | 8,256 | 325 | **107,397** (~420 KB) | 256 |
+| visual | 2,130,432 | 8,256 | 325 | **2,139,013** | 8,192 |
 
 The visual model is dominated by the 4096→64 input projection, i.e. capacity goes
 into the embedding width, not the recurrence.
@@ -230,16 +235,18 @@ Written per modality:
 
 | Path | Content |
 |---|---|
-| `models/bilstm_{mod}.tf.keras` | SavedModel-format Keras model |
+| `models/bilstm_{mod}.tf.keras` | SavedModel-format Keras model with embedded `Normalization` layer |
 | `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data`, `norm_stats` path, `best_epoch`, `best_val_mae`, `val_metrics`, `test_metrics` (optional), full `history` |
-| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}` per feature dim |
+| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}` per feature dim (inspection / legacy fallback) |
 
-Downstream consumers (`app_prediction/personality_detector.py`):
+Downstream consumers (`app_prediction/personality_detector.py`) feed raw features
+to the models; the embedded normalization handles scaling. The JSON stats are
+used only when a model lacks a `Normalization` layer:
 
 ```
 models/bilstm_audio_tf.keras
 models/bilstm_visual_tf.keras
-app_prediction/models/norm_stats_{audio,visual}.json
+app_prediction/models/norm_stats_{audio,visual}.json   # legacy fallback
 ```
 
 Train/val arrays and the Keras session are released between modalities
@@ -336,10 +343,12 @@ Reading of the numbers:
    the two are conceptually different quantities.
 3. **`overall.r2` is a mean of per-trait R²**, which is not the pooled R² most
    readers assume. Document it in any thesis table that quotes it.
-4. **float16 storage reduces normalization precision.** With `dtype="float16"`,
-   `X -= mean` / `X /= std` run in float16, so normalized values carry ~1e-3
-   relative error. Acceptable for training, but results will not match the
-   float32 run exactly.
+4. **float16 storage no longer reduces normalization precision.** With
+   `dtype="float16"` the raw features are stored at half precision, but the
+   embedded `Normalization` layer runs in the model compute dtype (float32 after
+   the `Sequence` cast), so normalized values do not incur the old in-place
+   float16 rounding error. Raw feature quantization is still ~1e-3 relative, so
+   results will not match a float32 run exactly.
 5. **Silent clip dropping.** Bad-shape / non-finite / unreadable `.npy` files are
    skipped without a warning; only the surviving count is printed. If the count
    drops unexpectedly, feature extraction is suspect.

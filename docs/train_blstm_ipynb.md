@@ -41,16 +41,17 @@ flowchart TD
         V --> B[visual (30,4096)]
     end
     subgraph tr[Training train_blstm.ipynb]
-        A --> N{z-score<br/>train-only stats}
+        A --> N{train-only<br/>mean/std}
         B --> N
-        N --> M[BiLSTM x2]
-        M -->|history.json + norm_stats.json| AR[models/*.keras]
+        N --> NL[embed Normalization layer]
+        NL --> M[BiLSTM x2]
+        M -->|history.json| AR[models/*.keras<br/>with normalization]
         M -->|history.json| HR[models/*_history.json]
         N --> SR[app_prediction/models/norm_stats_*.json]
     end
     subgraph dn[Downstream inference personality_detector.py]
         AR -->|load| P
-        SR -->|load| P[PersonalityPredictor]
+        SR -->|fallback stats| P[PersonalityPredictor]
         V2[videos] -->|extract| A2[audio feature]
         V2 --> B2[visual feature]
         P --> S1[audio OCEAN score]
@@ -65,9 +66,10 @@ flowchart TD
 
 The training notebook consumes already-extracted features in
 `output/{audio,visual}/{train,val,test}/*.npy` and ChaLearn annotations in
-`first-impressions/annotations/`. It writes the three objects the inference
-module depends on: the trained Keras model, a normalization JSON per modality,
-and a `history.json` describing the training configuration and metrics.
+`first-impressions/annotations/`. It writes the objects the inference module
+depends on: the trained Keras model (with normalization embedded), a
+normalization JSON per modality (inspection / legacy fallback), and a
+`history.json` describing the training configuration and metrics.
 
 ---
 
@@ -160,15 +162,18 @@ X_norm = (X - mean) / std
 
 The reduction is over axes `(0, 1)` (clips and time steps), yielding one scalar
 mean and std per input feature. The `+1e-8` epsilon guards division by zero. The
-train-derived `mean`/`std` are applied **in place** to train and validation
-arrays (and to the test array, when `eval_test=True`), which is what prevents
-test-set statistics from leaking into training.
+train-derived `mean`/`variance` (`variance = std**2`) are embedded as the first
+`tf.keras.layers.Normalization` layer, so the model normalizes internally and is
+fed raw feature arrays. Only train statistics are used, which prevents test-set
+leakage.
 
 The same two arrays are serialized to
-`app_prediction/models/norm_stats_{audio,visual}.json` so that
-`personality_detector.py` can apply the **identical** transformation to live
-features. The inference module is also capable of recomputing these statistics
-from the training features via `compute_norm_stats` if a JSON is missing.
+`app_prediction/models/norm_stats_{audio,visual}.json` for inspection and as a
+fallback for legacy models without a normalization layer.
+`personality_detector.py` feeds raw features to models that contain the layer and
+falls back to applying the JSON stats otherwise. The inference module is also
+capable of recomputing these statistics from the training features via
+`compute_norm_stats` if a JSON is missing.
 
 ### 5.2 Storage dtype selection
 
@@ -193,7 +198,8 @@ For either modality the network is identical in structure:
 
 ```mermaid
 flowchart LR
-    I([Input seq feat]) --> B[Bidirectional LSTM 64\n(returns 128)]
+    I([Input seq feat]) --> N[Normalization\ntrain mean/var]
+    N --> B[Bidirectional LSTM 64\n(returns 128)]
     B --> D1[Dropout 0.3]
     D1 --> H[Dense 64 relu]
     H --> D2[Dropout 0.3]
@@ -201,6 +207,8 @@ flowchart LR
 ```
 
 - `Input(seq_len, feat_dim)`.
+- `Normalization(mean, variance)` — train-only stats embedded in the graph, so
+  the model consumes raw features and normalizes internally.
 - `Bidirectional(LSTM(64))` — forward plus backward pass, concatenation yields
   `2 * 64 = 128` units. The LSTM parameter count per direction is
   `4 * hidden * (feat + hidden + 1)` (input, forget, output, cell gates), so
@@ -234,16 +242,16 @@ flowchart TD
     C --> D[pick_dtype RAM-aware]
     D --> E[load_features float16/32]
     E --> F[compute train mean/std]
-    F --> G[apply z-score in place]
-    G --> H[save norm_stats_{mod}.json]
-    H --> I[build_model compile]
+    F --> H[save norm_stats_{mod}.json]
+    F --> I[build_model with embedded\nNormalization layer]
+    H --> I
     I --> J[fit Sequence\nEarlyStopping val_mae]
     J --> K[restore best weights]
     K --> L[predict val metrics]
     L --> M[save bilstm_{mod}.keras]
     M --> N[save history.json]
     N --> O{eval_test?}
-    O -->|yes| P[load test, normalize, predict]
+    O -->|yes| P[load test, predict raw]
     O -->|no| Q[clear session]
     P --> Q
     Q --> R[next modality]
@@ -255,8 +263,10 @@ Step-by-step, per modality:
 2. **Clip intersection** with `feature_clips` and optional `limit` truncation.
 3. **Dtype selection** (`pick_dtype`) to bound peak memory.
 4. **Feature load** into a preallocated array filled file-by-file.
-5. **Train-only statistics** computed and persisted (Section 5).
-6. **Model build** via `build_model`, `compile` with Adam/MSE/MAE.
+5. **Train-only statistics** computed and persisted, then embedded into the
+   model as a `Normalization` layer (Section 5).
+6. **Model build** via `build_model(..., mean, variance)`, `compile` with
+   Adam/MSE/MAE.
 7. **`model.fit`** over a `keras.utils.Sequence` with
    `EarlyStopping(monitor="val_mae", patience=10, restore_best_weights=True)`.
    The sequence owns a permutation of indices, reshuffled per epoch for the
@@ -266,8 +276,8 @@ Step-by-step, per modality:
 9. **Artifact write**: `bilstm_{mod}_tf.keras` and
    `bilstm_{mod}_tf_history.json` (config, counts, best epoch, val metrics, and
    the full per-epoch `loss`/`mae`/`val_loss`/`val_mae` history).
-10. The same z-score transform is applied to the test array and the test set
-    scored, only when `eval_test=True`.
+10. The test set is scored with raw features (normalization is inside the model),
+    only when `eval_test=True`.
 11. Between modalities the train/val arrays and the Keras session are released
     (`del`, `clear_session()`, `gc.collect()`) because the visual float32 set is
     large (~3.9 GB for train + validation together).
@@ -317,17 +327,17 @@ is the epoch index of the minimum recorded `val_mae` in the training history.
 
 | Path | Content |
 |---|---|
-| `models/bilstm_{mod}_tf.keras` | SavedModel-format Keras model, loadable by `tf.keras.models.load_model`. |
+| `models/bilstm_{mod}_tf.keras` | SavedModel-format Keras model with an embedded `Normalization` layer, loadable by `tf.keras.models.load_model`. |
 | `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data` (train/val/test clip counts and `features_root`), `norm_stats` path, `best_epoch`, `best_val_mae`, `val_metrics`, optional `test_metrics`, full per-epoch `history`. |
-| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}`, one scalar per feature dimension. |
+| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}`, one scalar per feature dimension (inspection / legacy fallback). |
 
 Downstream the inference module consumes only:
 
 ```
 models/bilstm_audio_tf.keras
 models/bilstm_visual_tf.keras
-app_prediction/models/norm_stats_audio.json
-app_prediction/models/norm_stats_visual.json
+app_prediction/models/norm_stats_audio.json   # fallback for legacy models
+app_prediction/models/norm_stats_visual.json  # fallback for legacy models
 ```
 
 and combines the two modality scores by arithmetic mean.
@@ -369,7 +379,8 @@ and combines the two modality scores by arithmetic mean.
   validation split, so `val_metrics` carry the variance of one partition rather
   than a cross-validated estimate; `eval_test=True` adds a test pass but still
   no cross-validation.
-- **float16 storage trade-off.** If RAM forces `dtype="float16"`, the
-  in-place normalization runs in float16, introducing ~1e-3 relative error in
-  the standardized inputs; this is acceptable for training but breaks exact
-  parity with a float32 run.
+- **float16 storage trade-off.** If RAM forces `dtype="float16"`, raw features
+  are stored at half precision. Normalization now runs in the model compute
+  dtype (float32 after the `Sequence` cast), so the old in-place float16
+  rounding error is gone; only the raw feature quantization (~1e-3 relative)
+  remains, so exact parity with a float32 run is still not guaranteed.

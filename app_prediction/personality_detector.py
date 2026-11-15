@@ -4,8 +4,9 @@ Personality detection using the trained BiLSTM models in ../models.
 Pipeline for a video file:
   1. Audio  : decode to PCM via PyAV -> VGGish embeddings -> (15, 128)
   2. Visual : sample 30 frames -> VGG-Face embeddings (DeepFace) -> (30, 4096)
-  3. Score  : normalize with training-set stats, predict with both BiLSTM
-              models, then late-fuse (average) into a single OCEAN result.
+  3. Score  : predict with both BiLSTM models (normalization is embedded in the
+              model graph; legacy models fall back to the saved norm stats), then
+              late-fuse (average) into a single OCEAN result.
 
 Usage:
     # Detect personality from a video
@@ -300,9 +301,18 @@ class PersonalityPredictor:
         self.visual_model = tf.keras.models.load_model(VISUAL_MODEL_PATH)
         self.stats = {mod: load_norm_stats(mod) for mod in ("audio", "visual")}
 
+    @staticmethod
+    def _has_norm_layer(model):
+        return any(
+            type(layer).__name__ == "Normalization"
+            for layer in getattr(model, "layers", [])
+        )
+
     def _predict(self, model, features, mod):
-        mean, std = self.stats[mod]
-        x = (features[None, ...].astype(np.float32) - mean) / std
+        x = features[None, ...].astype(np.float32)
+        if not self._has_norm_layer(model):
+            mean, std = self.stats[mod]
+            x = (x - mean) / std
         return model.predict(x, verbose=0)[0]
 
     def predict(self, video_path):

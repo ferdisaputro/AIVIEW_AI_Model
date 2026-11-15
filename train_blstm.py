@@ -6,13 +6,14 @@ One model per modality:
   visual : (batch, 30, 4096) VGG-Face embeddings -> models/bilstm_visual_tf.keras
 
 Architecture (per modality, proven config from old/bilstm_train_tf.ipynb):
-  Input -> Bidirectional(LSTM(hidden)) -> Dropout -> Dense(64, relu)
-        -> Dropout -> Dense(5, sigmoid)
+  Input -> Normalization(train mean/var) -> Bidirectional(LSTM(hidden))
+        -> Dropout -> Dense(64, relu) -> Dropout -> Dense(5, sigmoid)
 
 Labels: First Impressions pickle annotations (drop `interview`, keep 5 OCEAN
-traits). Features are z-scored per dimension with train-only statistics; the
-same stats are written to app_prediction/models/norm_stats_{mod}.json so the
-inference app (personality_detector.py) normalizes identically.
+traits). Features are z-scored per dimension with train-only statistics, which
+are embedded as a Keras Normalization layer inside each saved model so inference
+accepts raw features directly. The same stats are written to
+app_prediction/models/norm_stats_{mod}.json for inspection / legacy models.
 
 Evaluation reports MAE, RMSE and R2 (overall + per trait) on the validation
 split into models/bilstm_{mod}_tf_history.json.
@@ -195,9 +196,21 @@ def pick_dtype(args, n_clips_by_split, mod):
 # Model
 # ---------------------------------------------------------------------------
 
-def build_model(tf, seq_len, feat_dim, hidden, dropout, lr, weight_decay):
+def build_model(tf, seq_len, feat_dim, hidden, dropout, lr, weight_decay,
+                mean=None, variance=None):
     inp = tf.keras.Input(shape=(seq_len, feat_dim))
-    x = tf.keras.layers.Bidirectional(tf.keras.layers.LSTM(hidden))(inp)
+    if mean is not None and variance is not None:
+        norm = tf.keras.layers.Normalization(
+            axis=-1,
+            mean=np.asarray(mean, dtype=np.float32),
+            variance=np.asarray(variance, dtype=np.float32),
+            dtype="float32",
+            name="feature_normalization",
+        )
+        x = norm(inp)
+    else:
+        x = inp
+    x = tf.keras.layers.Bidirectional(tf.keras.layers.LSTM(hidden))(x)
     x = tf.keras.layers.Dropout(dropout)(x)
     x = tf.keras.layers.Dense(64, activation="relu")(x)
     x = tf.keras.layers.Dropout(dropout)(x)
@@ -314,10 +327,7 @@ def train_modality(mod, args, tf):
 
     mean = np.mean(Xtr, axis=(0, 1), dtype=np.float64)
     std = np.std(Xtr, axis=(0, 1), dtype=np.float64) + 1e-8
-    Xtr -= mean
-    Xtr /= std
-    Xva -= mean
-    Xva /= std
+    variance = std ** 2
 
     os.makedirs(args.stats_dir, exist_ok=True)
     stats_path = os.path.join(args.stats_dir, f"norm_stats_{mod}.json")
@@ -326,7 +336,8 @@ def train_modality(mod, args, tf):
     print(f"  saved {stats_path}")
 
     model = build_model(tf, seq_len, feat_dim, args.hidden, args.dropout,
-                        args.learning_rate, args.weight_decay)
+                        args.learning_rate, args.weight_decay,
+                        mean=mean, variance=variance)
     model.summary()
 
     Seq = make_sequence_class(tf)
@@ -385,8 +396,6 @@ def train_modality(mod, args, tf):
         Xte, kept_te = load_features(args.features_root, mod, "test",
                                      clips["test"], dtype)
         yte = np.stack([labels["test"][c] for c in kept_te])
-        Xte -= mean
-        Xte /= std
         test_ds = Seq(Xte, yte, args.batch_size, shuffle=False)
         test_metrics = regression_metrics(yte, model.predict(test_ds, verbose=0))
         print_metrics(f"  {mod} test metrics", test_metrics)
