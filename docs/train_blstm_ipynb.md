@@ -33,42 +33,57 @@ with the same list:
 ---
 
 ## 1. System position
-
 ```mermaid
 flowchart TD
-    subgraph up[Upstream feature extraction]
-        V[raw videos] -->|vid_to_vec.ipynb / vid_to_wav_vec.ipynb| A[audio (15,128)]
-        V --> B[visual (30,4096)]
-    end
-    subgraph tr[Training train_blstm.ipynb]
-        A --> N{train-only<br/>mean/std}
-        B --> N
-        N --> NL[embed Normalization layer]
-        NL --> M[BiLSTM x2]
-        M -->|history.json| AR[models/*.keras<br/>with normalization]
-        M -->|history.json| HR[models/*_history.json]
-        N --> SR[app_prediction/models/norm_stats_*.json]
-    end
-    subgraph dn[Downstream inference personality_detector.py]
-        AR -->|load| P
-        SR -->|fallback stats| P[PersonalityPredictor]
-        V2[videos] -->|extract| A2[audio feature]
-        V2 --> B2[visual feature]
-        P --> S1[audio OCEAN score]
-        P --> S2[visual OCEAN score]
-        S1 --> F[(fuse = mean)]
-        S2 --> F
-        F --> R[(fused OCEAN)]
-    end
-    classDef box fill:#f5f7fa,stroke:#b8c1d1;
-    class AR,HR,SR box
+
+  subgraph up["Upstream Feature Extraction"]
+    V["Raw Videos"]
+    V -->|vid_to_vec.ipynb| B["Visual Features<br/>(30, 4096)"]
+    V -->|vid_to_wav_vec.ipynb| A["Audio Features<br/>(15, 128)"]
+  end
+
+  subgraph tr["Training - train_blstm.ipynb"]
+    A --> AN["Audio Normalization<br/>(Train-only Mean/Std)"]
+    B --> BN["Visual Normalization<br/>(Train-only Mean/Std)"]
+    AN --> AL["Audio Normalization Layer"]
+    BN --> BL["Visual Normalization Layer"]
+    AL --> AM["Audio BiLSTM"]
+    BL --> BM["Visual BiLSTM"]
+    AM --> AR["Audio Model<br/>(.keras)"]
+    BM --> BR["Visual Model<br/>(.keras)"]
+    AM --> AH["Audio Training History<br/>(*_history.json)"]
+    BM --> BH["Visual Training History<br/>(*_history.json)"]
+  end
+
+  subgraph dn["Downstream Inference - personality_detector.py"]
+    V2["Input Videos"]
+    V2 -->|Extract| A2["Audio Features"]
+    V2 -->|Extract| B2["Visual Features"]
+    AR -->|Load| P["PersonalityPredictor"]
+    BR -->|Load| P
+    A2 --> P
+    B2 --> P
+    P --> S1["Audio OCEAN Scores"]
+    P --> S2["Visual OCEAN Scores"]
+    S1 --> F["Score Fusion<br/>(Element-wise Mean)"]
+    S2 --> F
+    F --> R["Fused OCEAN Scores"]
+  end
+
+  classDef data fill:#eaf2ff,stroke:#4a78b8,color:#1f2937;
+  classDef model fill:#eaf7ed,stroke:#4c956c,color:#1f2937;
+  classDef output fill:#fff3df,stroke:#c28a32,color:#1f2937;
+
+  class V,V2,A,B,A2,B2 data;
+  class AR,BR,P model;
+  class AH,BH,S1,S2,F,R output;
 ```
 
 The training notebook consumes already-extracted features in
+
 `output/{audio,visual}/{train,val,test}/*.npy` and ChaLearn annotations in
 `first-impressions/annotations/`. It writes the objects the inference module
-depends on: the trained Keras model (with normalization embedded), a
-normalization JSON per modality (inspection / legacy fallback), and a
+depends on: the trained Keras model (with normalization embedded) and a
 `history.json` describing the training configuration and metrics.
 
 ---
@@ -133,7 +148,7 @@ flowchart LR
     A[annotations per split] -->|video ids| I
     F[feature dir per modality/split] -->|.npy ids| I{id intersection}
     I -->|kept = features AND labels| K[kept clip list]
-    K --limit--> KL[truncated kept]
+    K -->|limit| KL[truncated kept]
     KL --> S[load_features stack]
     KL --> L[stack labels in kept order]
     S --> X[(features ndarray)]
@@ -165,15 +180,7 @@ mean and std per input feature. The `+1e-8` epsilon guards division by zero. The
 train-derived `mean`/`variance` (`variance = std**2`) are embedded as the first
 `tf.keras.layers.Normalization` layer, so the model normalizes internally and is
 fed raw feature arrays. Only train statistics are used, which prevents test-set
-leakage.
-
-The same two arrays are serialized to
-`app_prediction/models/norm_stats_{audio,visual}.json` for inspection and as a
-fallback for legacy models without a normalization layer.
-`personality_detector.py` feeds raw features to models that contain the layer and
-falls back to applying the JSON stats otherwise. The inference module is also
-capable of recomputing these statistics from the training features via
-`compute_norm_stats` if a JSON is missing.
+leakage. `personality_detector.py` feeds raw features directly to these models.
 
 ### 5.2 Storage dtype selection
 
@@ -198,8 +205,8 @@ For either modality the network is identical in structure:
 
 ```mermaid
 flowchart LR
-    I([Input seq feat]) --> N[Normalization\ntrain mean/var]
-    N --> B[Bidirectional LSTM 64\n(returns 128)]
+    I(["Input seq feat"]) --> N["Normalization<br/>train mean/var"]
+    N --> B["Bidirectional LSTM 64<br/>(returns 128)"]
     B --> D1[Dropout 0.3]
     D1 --> H[Dense 64 relu]
     H --> D2[Dropout 0.3]
@@ -242,13 +249,11 @@ flowchart TD
     C --> D[pick_dtype RAM-aware]
     D --> E[load_features float16/32]
     E --> F[compute train mean/std]
-    F --> H[save norm_stats_{mod}.json]
-    F --> I[build_model with embedded\nNormalization layer]
-    H --> I
-    I --> J[fit Sequence\nEarlyStopping val_mae]
+    F --> I["build_model with embedded<br/>Normalization layer"]
+    I --> J["fit Sequence<br/>EarlyStopping val_mae"]
     J --> K[restore best weights]
     K --> L[predict val metrics]
-    L --> M[save bilstm_{mod}.keras]
+    L --> M["save bilstm_{mod}_tf.keras"]
     M --> N[save history.json]
     N --> O{eval_test?}
     O -->|yes| P[load test, predict raw]
@@ -263,8 +268,8 @@ Step-by-step, per modality:
 2. **Clip intersection** with `feature_clips` and optional `limit` truncation.
 3. **Dtype selection** (`pick_dtype`) to bound peak memory.
 4. **Feature load** into a preallocated array filled file-by-file.
-5. **Train-only statistics** computed and persisted, then embedded into the
-   model as a `Normalization` layer (Section 5).
+5. **Train-only statistics** computed and embedded into the model as a
+   `Normalization` layer (Section 5).
 6. **Model build** via `build_model(..., mean, variance)`, `compile` with
    Adam/MSE/MAE.
 7. **`model.fit`** over a `keras.utils.Sequence` with
@@ -328,16 +333,13 @@ is the epoch index of the minimum recorded `val_mae` in the training history.
 | Path | Content |
 |---|---|
 | `models/bilstm_{mod}_tf.keras` | SavedModel-format Keras model with an embedded `Normalization` layer, loadable by `tf.keras.models.load_model`. |
-| `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data` (train/val/test clip counts and `features_root`), `norm_stats` path, `best_epoch`, `best_val_mae`, `val_metrics`, optional `test_metrics`, full per-epoch `history`. |
-| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}`, one scalar per feature dimension (inspection / legacy fallback). |
+| `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data` (train/val/test clip counts and `features_root`), `best_epoch`, `best_val_mae`, `val_metrics`, optional `test_metrics`, full per-epoch `history`. |
 
 Downstream the inference module consumes only:
 
 ```
 models/bilstm_audio_tf.keras
 models/bilstm_visual_tf.keras
-app_prediction/models/norm_stats_audio.json   # fallback for legacy models
-app_prediction/models/norm_stats_visual.json  # fallback for legacy models
 ```
 
 and combines the two modality scores by arithmetic mean.

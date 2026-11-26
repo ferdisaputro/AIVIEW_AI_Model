@@ -42,7 +42,6 @@ working directory set to `app/` (repo layout `skripsi/app`):
 | `DEFAULT_FEATURES_ROOT` | `.../skripsi/output` |
 | `DEFAULT_ANNOTATIONS_DIR` | `.../skripsi/first-impressions/annotations` |
 | `DEFAULT_MODEL_DIR` | `.../skripsi/app/models` |
-| `DEFAULT_STATS_DIR` | `.../skripsi/app/app_prediction/models` |
 
 ### Inputs
 
@@ -145,14 +144,10 @@ float16-storage run still trains in float32.
 i.e. one scalar mean and std per feature dimension (`feat_dim` values), with
 `std += 1e-8` to avoid divide-by-zero. These stats are embedded as the first
 `tf.keras.layers.Normalization` layer of the model (`variance = std**2`), so the
-saved `.keras` file accepts raw features and normalizes internally. They are also
-persisted to `app_prediction/models/norm_stats_{mod}.json`.
+saved `.keras` file accepts raw features and normalizes internally.
 
 Train-only stats prevent leakage; embedding them in the model graph means
-`personality_detector.py` can feed raw extracted features directly. The JSON is
-kept for inspection and as a fallback for legacy models without a normalization
-layer; that module can also recompute the stats itself (`compute_norm_stats`) if
-the JSON is missing.
+`personality_detector.py` can feed raw extracted features directly.
 
 ### 4.6 Batching
 
@@ -236,17 +231,14 @@ Written per modality:
 | Path | Content |
 |---|---|
 | `models/bilstm_{mod}.tf.keras` | SavedModel-format Keras model with embedded `Normalization` layer |
-| `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data`, `norm_stats` path, `best_epoch`, `best_val_mae`, `val_metrics`, `test_metrics` (optional), full `history` |
-| `app_prediction/models/norm_stats_{mod}.json` | `{"mean": [...], "std": [...]}` per feature dim (inspection / legacy fallback) |
+| `models/bilstm_{mod}_tf_history.json` | `modality`, `traits`, `config`, `data`, `best_epoch`, `best_val_mae`, `val_metrics`, `test_metrics` (optional), full `history` |
 
 Downstream consumers (`app_prediction/personality_detector.py`) feed raw features
-to the models; the embedded normalization handles scaling. The JSON stats are
-used only when a model lacks a `Normalization` layer:
+to the models; the embedded normalization handles scaling. They consume only:
 
 ```
 models/bilstm_audio_tf.keras
 models/bilstm_visual_tf.keras
-app_prediction/models/norm_stats_{audio,visual}.json   # legacy fallback
 ```
 
 Train/val arrays and the Keras session are released between modalities

@@ -5,35 +5,21 @@ Pipeline for a video file:
   1. Audio  : decode to PCM via PyAV -> VGGish embeddings -> (15, 128)
   2. Visual : sample 30 frames -> VGG-Face embeddings (DeepFace) -> (30, 4096)
   3. Score  : predict with both BiLSTM models (normalization is embedded in the
-              model graph; legacy models fall back to the saved norm stats), then
-              late-fuse (average) into a single OCEAN result.
+              model graph), then late-fuse (average) into a single OCEAN result.
 
 Usage:
     # Detect personality from a video
     python personality_detector.py --video path/to/video.mp4
-
-    # (Re)compute + save normalization stats from the extracted training features
-    python personality_detector.py --compute-stats
 """
 
 import os
 import sys
-import glob
-import json
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(ROOT)
 
 AUDIO_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_audio_tf.keras")
 VISUAL_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_visual_tf.keras")
-STATS_DIR = os.path.join(APP_DIR, "models")
-
-TRAIN_FEATURES_ROOT = {
-    "audio": os.path.join(PROJECT_ROOT, "output", "audio", "train"),
-    "visual": os.path.join(PROJECT_ROOT, "output", "visual", "train"),
-}
 
 OCEAN = ["extraversion", "neuroticism", "agreeableness", "conscientiousness", "openness"]
 SEQ_LEN = {"audio": 15, "visual": 30}
@@ -205,72 +191,6 @@ def _pad_trim(arr, seq_len, feat_dim):
 
 
 # ---------------------------------------------------------------------------
-# Normalization statistics
-# ---------------------------------------------------------------------------
-
-def compute_norm_stats(mod):
-    """Training-set per-dimension mean/std (identical to train_blstm.py).
-
-    Two streaming passes (one file at a time) to stay within RAM; stacking all
-    clips first would need ~3x the dataset size for visual (30, 4096).
-    """
-    root = TRAIN_FEATURES_ROOT[mod]
-    paths = sorted(glob.glob(os.path.join(root, "*.npy")))
-    if not paths:
-        raise FileNotFoundError(f"Could not find training features in {root}")
-
-    feat_dim = FEAT_DIM[mod]
-
-    def good(arr):
-        return arr.shape == (SEQ_LEN[mod], feat_dim) and np.isfinite(arr).all()
-
-    count = 0
-    s = np.zeros(feat_dim, dtype=np.float64)
-    loaded = []
-    for path in paths:
-        try:
-            arr = np.load(path)
-        except (OSError, ValueError):
-            continue
-        if not good(arr):
-            continue
-        loaded.append(path)
-        s += arr.sum(axis=(0, 1), dtype=np.float64)
-        count += arr.shape[0] * arr.shape[1]
-    if count == 0:
-        raise FileNotFoundError(f"Could not find training features in {root}")
-
-    mean = s / count
-    ss = np.zeros(feat_dim, dtype=np.float64)
-    for path in loaded:
-        arr = np.load(path)
-        d = arr.astype(np.float64) - mean
-        ss += np.sum(d * d, axis=(0, 1))
-    std = np.sqrt(ss / count) + 1e-8
-    return mean, std
-
-
-def save_norm_stats():
-    os.makedirs(STATS_DIR, exist_ok=True)
-    for mod in ("audio", "visual"):
-        mean, std = compute_norm_stats(mod)
-        out = os.path.join(STATS_DIR, f"norm_stats_{mod}.json")
-        with open(out, "w") as f:
-            json.dump({"mean": mean.tolist(), "std": std.tolist()}, f)
-        print(f"saved {out} ({len(mean)} dims)")
-
-
-def load_norm_stats(mod):
-    p = os.path.join(STATS_DIR, f"norm_stats_{mod}.json")
-    if not os.path.exists(p):
-        save_norm_stats()
-    with open(p) as f:
-        d = json.load(f)
-    return (np.asarray(d["mean"], dtype=np.float32),
-            np.asarray(d["std"], dtype=np.float32))
-
-
-# ---------------------------------------------------------------------------
 # Model loading & prediction
 # ---------------------------------------------------------------------------
 
@@ -299,20 +219,10 @@ class PersonalityPredictor:
         self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
         print("loading visual BiLSTM model ...")
         self.visual_model = tf.keras.models.load_model(VISUAL_MODEL_PATH)
-        self.stats = {mod: load_norm_stats(mod) for mod in ("audio", "visual")}
 
     @staticmethod
-    def _has_norm_layer(model):
-        return any(
-            type(layer).__name__ == "Normalization"
-            for layer in getattr(model, "layers", [])
-        )
-
-    def _predict(self, model, features, mod):
+    def _predict(model, features):
         x = features[None, ...].astype(np.float32)
-        if not self._has_norm_layer(model):
-            mean, std = self.stats[mod]
-            x = (x - mean) / std
         return model.predict(x, verbose=0)[0]
 
     def predict(self, video_path):
@@ -321,8 +231,8 @@ class PersonalityPredictor:
         print("extracting visual features ...")
         visual_feat = extract_visual_features(video_path)
 
-        audio = self._predict(self.audio_model, audio_feat, "audio")
-        visual = self._predict(self.visual_model, visual_feat, "visual")
+        audio = self._predict(self.audio_model, audio_feat)
+        visual = self._predict(self.visual_model, visual_feat)
         fused = (audio + visual) / 2.0
         # fused = visual
         return {
@@ -351,9 +261,6 @@ def warmup():
 
 def main(argv=None):
     argv = sys.argv if argv is None else argv
-    if "--compute-stats" in argv:
-        save_norm_stats()
-        return 0
     if "--video" in argv:
         video = argv[argv.index("--video") + 1]
     else:
