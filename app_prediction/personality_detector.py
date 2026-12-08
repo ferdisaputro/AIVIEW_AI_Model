@@ -256,15 +256,27 @@ def _prepare_tensorflow():
 
 
 class PersonalityPredictor:
-    def __init__(self):
+    def __init__(
+        self,
+        audio_model_path=AUDIO_MODEL_PATH,
+        visual_model_path=VISUAL_MODEL_PATH,
+        fusion_weights_path=FUSION_WEIGHTS_PATH,
+        use_fusion_weights=True,
+    ):
         tf = _prepare_tensorflow()
-        print("loading audio BiLSTM model ...")
-        self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
-        print("loading visual BiLSTM model ...")
-        self.visual_model = tf.keras.models.load_model(VISUAL_MODEL_PATH)
-        self.fusion_weights = load_fusion_weights()
+        print(f"loading audio BiLSTM model: {audio_model_path}")
+        self.audio_model = tf.keras.models.load_model(audio_model_path)
+        print(f"loading visual BiLSTM model: {visual_model_path}")
+        self.visual_model = tf.keras.models.load_model(visual_model_path)
+        self.fusion_weights = load_fusion_weights(fusion_weights_path) if use_fusion_weights else None
+        self.fusion_weights_path = fusion_weights_path
+        self.use_fusion_weights = use_fusion_weights
         if self.fusion_weights:
-            print("using fitted trait-wise fusion weights")
+            print(f"using fitted trait-wise fusion weights: {fusion_weights_path}")
+        elif use_fusion_weights:
+            print(f"no valid fusion weights loaded; using 0.5/0.5 average: {fusion_weights_path}")
+        else:
+            print("fusion weights disabled; using 0.5/0.5 average")
 
     @staticmethod
     def _predict(model, features):
