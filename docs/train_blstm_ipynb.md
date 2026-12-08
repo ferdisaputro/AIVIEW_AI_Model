@@ -228,7 +228,8 @@ flowchart LR
 Compile: `Adam(learning_rate=1e-4, weight_decay=1e-5)`, `loss = "mse"`,
 `metrics = ["mae"]`. MSE fits the bounded regression setting (sigmoid output
 already saturates into `[0, 1]`, so the loss is a plain squared distance per
-trait); MAE is the monitored metric both for early stopping and for reporting.
+trait); validation MSE (`val_loss`) drives early stopping and LR reduction,
+while MAE is reported and stored at the selected epoch.
 
 | Modality | LSTM params | Dense(64) | Head | Total |
 |---|---|---|---|---|
@@ -250,7 +251,7 @@ flowchart TD
     D --> E[load_features float16/32]
     E --> F[compute train mean/std]
     F --> I["build_model with embedded<br/>Normalization layer"]
-    I --> J["fit Sequence<br/>EarlyStopping val_mae"]
+    I --> J["fit Sequence<br/>EarlyStopping + LR plateau<br/>on val_loss"]
     J --> K[restore best weights]
     K --> L[predict val metrics]
     L --> M["save bilstm_{mod}_tf.keras"]
@@ -272,10 +273,12 @@ Step-by-step, per modality:
    `Normalization` layer (Section 5).
 6. **Model build** via `build_model(..., mean, variance)`, `compile` with
    Adam/MSE/MAE.
-7. **`model.fit`** over a `keras.utils.Sequence` with
-   `EarlyStopping(monitor="val_mae", patience=10, restore_best_weights=True)`.
-   The sequence owns a permutation of indices, reshuffled per epoch for the
-   train splitter only.
+ 7. **`model.fit`** over a `keras.utils.Sequence` with
+    `EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True)`
+    and `ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=4,
+    min_lr=1e-6)`. The sequence owns a permutation of indices, reshuffled per
+    epoch for the train splitter only.
+
 8. **Validation** `predict` with the restored best weights (so reported metrics
    come from the checkpoint that will actually be saved, not the final epoch).
 9. **Artifact write**: `bilstm_{mod}_tf.keras` and
@@ -324,7 +327,7 @@ arrays to float64:
 
 Headline numbers are written into `models/bilstm_{mod}_tf_history.json` under
 `val_metrics`, computed from the restored best weights. The best epoch itself
-is the epoch index of the minimum recorded `val_mae` in the training history.
+is the epoch index of the minimum recorded `val_loss` in the training history.
 
 ---
 

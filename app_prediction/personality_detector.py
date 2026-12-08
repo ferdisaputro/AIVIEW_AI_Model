@@ -4,14 +4,16 @@ Personality detection using the trained BiLSTM models in ../models.
 Pipeline for a video file:
   1. Audio  : decode to PCM via PyAV -> VGGish embeddings -> (15, 128)
   2. Visual : sample 30 frames -> VGG-Face embeddings (DeepFace) -> (30, 4096)
-  3. Score  : predict with both BiLSTM models (normalization is embedded in the
-              model graph), then late-fuse (average) into a single OCEAN result.
+   3. Score  : predict with both BiLSTM models (normalization is embedded in the
+               model graph), then late-fuse with fitted trait-wise weights into a
+               single OCEAN result (50/50 average when no weights were fitted).
 
 Usage:
     # Detect personality from a video
     python personality_detector.py --video path/to/video.mp4
 """
 
+import json
 import os
 import sys
 import numpy as np
@@ -20,10 +22,51 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 AUDIO_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_audio_tf.keras")
 VISUAL_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_visual_tf.keras")
+FUSION_WEIGHTS_PATH = os.path.join(ROOT, "models", "fusion_weights.json")
 
 OCEAN = ["extraversion", "neuroticism", "agreeableness", "conscientiousness", "openness"]
 SEQ_LEN = {"audio": 15, "visual": 30}
 FEAT_DIM = {"audio": 128, "visual": 4096}
+
+
+def load_fusion_weights(path=FUSION_WEIGHTS_PATH):
+    """Return {trait: (audio_weight, visual_weight, bias)} or None if unusable."""
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+
+    weights = data.get("weights", data) if isinstance(data, dict) else None
+    if not isinstance(weights, dict):
+        return None
+
+    fitted = {}
+    for trait in OCEAN:
+        coef = weights.get(trait)
+        if not isinstance(coef, dict):
+            return None
+        try:
+            fitted[trait] = (
+                float(coef["audio"]),
+                float(coef["visual"]),
+                float(coef.get("bias", 0.0)),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+    return fitted
+
+
+def fuse_scores(audio, visual, weights=None):
+    """Fuse OCEAN scores with shape (5,) or (n, 5), clipped to [0, 1]."""
+    audio = np.asarray(audio, dtype=np.float64)
+    visual = np.asarray(visual, dtype=np.float64)
+    fused = 0.5 * (audio + visual)
+    for i, trait in enumerate(OCEAN):
+        coef = weights.get(trait) if weights else None
+        if coef is not None:
+            fused[..., i] = coef[0] * audio[..., i] + coef[1] * visual[..., i] + coef[2]
+    return np.clip(fused, 0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +262,9 @@ class PersonalityPredictor:
         self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
         print("loading visual BiLSTM model ...")
         self.visual_model = tf.keras.models.load_model(VISUAL_MODEL_PATH)
+        self.fusion_weights = load_fusion_weights()
+        if self.fusion_weights:
+            print("using fitted trait-wise fusion weights")
 
     @staticmethod
     def _predict(model, features):
@@ -233,8 +279,7 @@ class PersonalityPredictor:
 
         audio = self._predict(self.audio_model, audio_feat)
         visual = self._predict(self.visual_model, visual_feat)
-        fused = (audio + visual) / 2.0
-        # fused = visual
+        fused = fuse_scores(audio, visual, self.fusion_weights)
         return {
             "audio": {t: float(s) for t, s in zip(OCEAN, audio)},
             "visual": {t: float(s) for t, s in zip(OCEAN, visual)},

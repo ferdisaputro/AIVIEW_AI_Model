@@ -1,0 +1,64 @@
+{
+  "weights": {
+    "extraversion": {
+      "audio": 0.41348341155173357,
+      "visual": 0.6659692285298233,
+      "bias": -0.03960815691382228
+    },
+    "neuroticism": {
+      "audio": 0.5270676562193943,
+      "visual": 0.5727428840191052,
+      "bias": -0.049837565369685345
+    },
+    "agreeableness": {
+      "audio": 0.41594458988101585,
+      "visual": 0.5547204386099005,
+      "bias": 0.020064849798584403
+    },
+    "conscientiousness": {
+      "audio": 0.47468502547458097,
+      "visual": 0.7403969765723446,
+      "bias": -0.10669418518321762
+    },
+    "openness": {
+      "audio": 0.45620389654366145,
+      "visual": 0.6191923191433131,
+      "bias": -0.036769118370672954
+    }
+  },
+  "meta": {
+    "fit_split": "val",
+    "alpha": 1.0,
+    "n": 1987,
+    "r2_before": {
+      "extraversion": 0.447071762519095,
+      "neuroticism": 0.4394534018582731,
+      "agreeableness": 0.3028161958581975,
+      "conscientiousness": 0.501142488994324,
+      "openness": 0.40878743341270707
+    },
+    "r2_after": {
+      "extraversion": 0.45882101224098204,
+      "neuroticism": 0.4458204715146854,
+      "agreeableness": 0.30507275847573945,
+      "conscientiousness": 0.5319076643675723,
+      "openness": 0.4168328820535676
+    },
+    "eval_split": "test",
+    "eval_n": 1991,
+    "eval_r2_before": {
+      "extraversion": 0.44882920825319594,
+      "neuroticism": 0.4381577095202489,
+      "agreeableness": 0.30859590472319753,
+      "conscientiousness": 0.4772947128290934,
+      "openness": 0.3961076162527606
+    },
+    "eval_r2_after": {
+      "extraversion": 0.46798844398446315,
+      "neuroticism": 0.4485108457263002,
+      "agreeableness": 0.3143352248684316,
+      "conscientiousness": 0.505389422807095,
+      "openness": 0.40514897082540424
+    }
+  }
+}

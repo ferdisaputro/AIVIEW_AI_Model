@@ -191,9 +191,10 @@ into the embedding width, not the recurrence.
 
 ### Callback
 
-`EarlyStopping(monitor="val_mae", patience=10, restore_best_weights=True)`.
-Training halts after 10 epochs without a new best `val_mae`, and weights are
-rolled back to the best epoch before saving.
+`EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True)` plus
+`ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=4, min_lr=1e-6)`.
+Training halts after 10 epochs without a new best `val_loss` (MSE, the quantity
+`R²` depends on), and weights are rolled back to the best epoch before saving.
 
 ### TF setup — `prepare_tf()`
 
@@ -329,10 +330,10 @@ Reading of the numbers:
    training starts. `train_blstm.py` has the correct `["train", "val"]`.
    Fix: replace that string with `"train"`, or edit the notebook from
    `train_blstm.py`, which is otherwise identical.
-2. **`meta["best_val_mae"]` is the history minimum, not a re-measured value.** It
-   is read from `history["val_mae"]` before `predict`. It happens to agree with
-   the printed per-trait table to ~5 decimals because weights were restored, but
-   the two are conceptually different quantities.
+2. **`meta["best_val_mae"]` is taken from the history at the best-loss epoch, not
+   re-measured.** It is read from `history["val_mae"]` before `predict`, while
+   `meta["best_val_loss"]` is the minimum of `history["val_loss"]`. The two are
+   conceptually different from the reported per-trait table.
 3. **`overall.r2` is a mean of per-trait R²**, which is not the pooled R² most
    readers assume. Document it in any thesis table that quotes it.
 4. **float16 storage no longer reduces normalization precision.** With
