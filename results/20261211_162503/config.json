@@ -1,0 +1,41 @@
+{
+  "timestamp": "20261211_162503",
+  "split": "test",
+  "model_dir": "2026-12-10_15-06",
+  "resolved_model_dir": "/mnt/4A3ED7573ED73AA1/aa-kuliah/skripsi/app/models/2026-12-10_15-06",
+  "audio_model_path": "/mnt/4A3ED7573ED73AA1/aa-kuliah/skripsi/app/models/2026-12-10_15-06/bilstm_audio_tf.keras",
+  "visual_model_path": "/mnt/4A3ED7573ED73AA1/aa-kuliah/skripsi/app/models/2026-12-10_15-06/bilstm_visual_tf.keras",
+  "fusion_weights_path": "/mnt/4A3ED7573ED73AA1/aa-kuliah/skripsi/app/models/2026-12-10_15-06/fusion_weights.json",
+  "fusion_weight": "auto",
+  "batch_size": 128,
+  "limit": 0,
+  "results_dir": "/mnt/4A3ED7573ED73AA1/aa-kuliah/skripsi/app/results/20261211_162503",
+  "n_matched": 1991,
+  "mean_metrics": {
+    "audio": {
+      "loss_mse": 0.015197682191981468,
+      "mae": 0.09892439704218584,
+      "rmse": 0.12324601286004278,
+      "accuracy": 0.9010756029578142,
+      "r2": 0.28365097163721975,
+      "pearson_r": 0.5328294497430885
+    },
+    "visual": {
+      "loss_mse": 0.013185670658223708,
+      "mae": 0.09122912815629261,
+      "rmse": 0.11479752800630749,
+      "accuracy": 0.9087708718437074,
+      "r2": 0.37631522833557485,
+      "pearson_r": 0.6149373069425484
+    },
+    "fused": {
+      "loss_mse": 0.012412027866414568,
+      "mae": 0.08966294039785527,
+      "rmse": 0.11139795719511528,
+      "accuracy": 0.9103370596021447,
+      "r2": 0.4132416552179519,
+      "pearson_r": 0.653557427816136
+    }
+  },
+  "fusion_weight_effective": "average_0.5_0.5_missing_json"
+}
