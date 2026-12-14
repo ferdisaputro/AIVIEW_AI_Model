@@ -17,12 +17,23 @@ import json
 import os
 import sys
 import numpy as np
+import pandas as pd
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import pickle
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 AUDIO_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_audio_tf.keras")
 VISUAL_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_visual_tf.keras")
 FUSION_WEIGHTS_PATH = os.path.join(ROOT, "models", "fusion_weights.json")
+
+TRAITS = ["neuroticism", "extraversion", "openness", "agreeableness", "conscientiousness"]
+JOB_TRAITS = ["Neuroticism", "Extraversion", "Openness", "Agreeableness", "Conscientiousness"]
+TOP_N = 3
+SIMILARITY_MODE = "centered"
+PROFILE_PATH = "../dataset/Profile_Weighed_n=50.xlsx"
 
 OCEAN = ["extraversion", "neuroticism", "agreeableness", "conscientiousness", "openness"]
 SEQ_LEN = {"audio": 15, "visual": 30}
@@ -233,6 +244,39 @@ def _pad_trim(arr, seq_len, feat_dim):
     return np.concatenate([arr, pad], axis=0)
 
 
+def cosine_similarity_matrix(job_matrix, person_vector, center=False):
+    job_matrix = np.asarray(job_matrix, dtype=np.float64)
+    person_vector = np.asarray(person_vector, dtype=np.float64)
+    if center:
+        job_matrix = job_matrix - 50.0
+        person_vector = person_vector - 50.0
+    denominator = np.linalg.norm(job_matrix, axis=1) * np.linalg.norm(person_vector)
+    return np.divide(
+        job_matrix @ person_vector,
+        denominator,
+        out=np.full(len(job_matrix), np.nan, dtype=np.float64),
+        where=denominator > 0,
+    )
+
+def read_ods_rows(path):
+    ODF_TABLE_NS = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+
+    with zipfile.ZipFile(path) as archive:
+        root = ET.fromstring(archive.read("content.xml"))
+    table = root.find(f".//{ODF_TABLE_NS}table")
+    if table is None:
+        raise ValueError(f"No table found in {path}")
+    rows = []
+    for row in table.findall(f"{ODF_TABLE_NS}table-row"):
+        repeat_row = int(row.attrib.get(f"{ODF_TABLE_NS}number-rows-repeated", "1"))
+        values = []
+        for cell in row.findall(f"{ODF_TABLE_NS}table-cell"):
+            repeat_col = int(cell.attrib.get(f"{ODF_TABLE_NS}number-columns-repeated", "1"))
+            text = "".join(cell.itertext()).strip()
+            values.extend([text] * repeat_col)
+        rows.extend([values] * min(repeat_row, 1000))
+    return rows
+
 # ---------------------------------------------------------------------------
 # Model loading & prediction
 # ---------------------------------------------------------------------------
@@ -289,15 +333,85 @@ class PersonalityPredictor:
         print("extracting visual features ...")
         visual_feat = extract_visual_features(video_path)
 
+        print("predicting audio")
         audio = self._predict(self.audio_model, audio_feat)
+        print("predicting visual")
         visual = self._predict(self.visual_model, visual_feat)
         fused = fuse_scores(audio, visual, self.fusion_weights)
+        print("completed")
         return {
             "audio": {t: float(s) for t, s in zip(OCEAN, audio)},
             "visual": {t: float(s) for t, s in zip(OCEAN, visual)},
             "fused": {t: float(s) for t, s in zip(OCEAN, fused)},
         }
 
+    @staticmethod
+    def load_occupation_profiles(profile_path=PROFILE_PATH):
+        rows = read_ods_rows(profile_path)
+        header_idx = next(i for i, row in enumerate(rows) if "ISCO_4d_name" in row)
+        header = rows[header_idx]
+        data_rows = [row for row in rows[header_idx + 1:] if any(value for value in row)]
+        valid_rows = [row[:7] for row in data_rows if len(row) >= 7 and all(row[i] != "" for i in range(7))]
+
+        occupation_profiles = pd.DataFrame(valid_rows, columns=header[:7])
+        for column in JOB_TRAITS + ["N"]:
+            occupation_profiles[column] = pd.to_numeric(occupation_profiles[column], errors="coerce")
+        occupation_profiles = occupation_profiles.dropna(subset=JOB_TRAITS + ["N"]).reset_index(drop=True)
+        occupation_profiles["N"] = occupation_profiles["N"].astype(int)
+
+        assert len(occupation_profiles) == 263, f"expected 263 occupations, got {len(occupation_profiles)}"
+        assert list(occupation_profiles.columns[:6]) == ["ISCO_4d_name"] + JOB_TRAITS
+
+        return occupation_profiles
+
+    @staticmethod
+    def load_training_stats(path):
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Annotation file not found: {path}")
+        with open(path, "rb") as handle:
+            raw = pickle.load(handle, encoding="latin1")
+        missing = [trait for trait in TRAITS if trait not in raw]
+        if missing:
+            raise KeyError(f"annotation file is missing traits: {missing}")
+        stats = {}
+        for trait in TRAITS:
+            values = np.asarray(list(raw[trait].values()), dtype=np.float64)
+            if values.size < 2 or np.std(values) == 0:
+                raise ValueError(f"invalid reference distribution for {trait}")
+            stats[trait] = {"mean": float(values.mean()), "std": float(values.std(ddof=0))}
+        return stats, str(path)
+
+    @staticmethod
+    def ocean_to_t_score(ocean_scores, stats):
+        scores = ocean_scores
+        records = []
+        for trait in TRAITS:
+            mean = float(stats[trait]["mean"])
+            std = float(stats[trait]["std"])
+            if not np.isfinite(std) or abs(std) < 1e-12:
+                raise ValueError(f"invalid sigma for {trait}")
+            z = (scores[trait] - mean) / std
+            t = (z * 10.0) + 50.0
+            records.append({"trait": trait, "score": scores[trait], "mu": mean, "sigma": std, "z_score": z, "t_score": t})
+        return pd.DataFrame(records).set_index("trait").loc[TRAITS]
+
+    @staticmethod
+    def recommend_jobs(ocean_scores, profiles, stats, top_n=TOP_N, mode=SIMILARITY_MODE):
+        if mode not in {"eq4", "centered"}:
+            raise ValueError("mode must be 'eq4' or 'centered'")
+        if not 1 <= top_n <= len(profiles):
+            raise ValueError(f"top_n must be between 1 and {len(profiles)}")
+        profile_table = PersonalityPredictor.ocean_to_t_score(ocean_scores, stats)
+        person_vector = profile_table.loc[TRAITS, "t_score"].to_numpy(dtype=np.float64)
+        job_matrix = profiles.loc[:, JOB_TRAITS].to_numpy(dtype=np.float64)
+        scored = profiles.copy()
+        scored["similarity_eq4"] = cosine_similarity_matrix(job_matrix, person_vector, center=False)
+        scored["similarity_centered"] = cosine_similarity_matrix(job_matrix, person_vector, center=True)
+        sort_column = "similarity_centered" if mode == "centered" else "similarity_eq4"
+        scored = scored.sort_values(sort_column, ascending=False, na_position="last").reset_index(drop=True)
+        scored.insert(0, "rank", np.arange(1, len(scored) + 1))
+        return scored.head(top_n).copy(), scored, profile_table
 
 _PREDICTOR = None
 
