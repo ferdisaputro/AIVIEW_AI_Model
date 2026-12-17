@@ -2,9 +2,10 @@
 Personality detection using the trained BiLSTM models in ../models.
 
 Pipeline for a video file:
-  1. Audio  : decode to PCM via PyAV -> VGGish embeddings -> (15, 128)
-  2. Visual : sample 30 frames -> VGG-Face embeddings (DeepFace) -> (30, 4096)
-   3. Score  : predict with both BiLSTM models (normalization is embedded in the
+  1. Validate: require duration >= 15 seconds; trim to 15 seconds when longer
+  2. Audio   : decode to PCM via PyAV -> VGGish embeddings -> (15, 128)
+  3. Visual  : sample 30 frames -> VGG-Face embeddings (DeepFace) -> (30, 4096)
+  4. Score   : predict with both BiLSTM models (normalization is embedded in the
                model graph), then late-fuse with fitted trait-wise weights into a
                single OCEAN result (50/50 average when no weights were fitted).
 
@@ -15,7 +16,10 @@ Usage:
 
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import numpy as np
 import pandas as pd
 import zipfile
@@ -24,6 +28,8 @@ from pathlib import Path
 import pickle
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATASETS_DIR = os.path.join(ROOT, "datasets")
+FIRST_IMPRESSIONS_DIR = os.path.join(DATASETS_DIR, "first-impressions")
 
 AUDIO_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_audio_tf.keras")
 VISUAL_MODEL_PATH = os.path.join(ROOT, "models", "bilstm_visual_tf.keras")
@@ -33,11 +39,13 @@ TRAITS = ["neuroticism", "extraversion", "openness", "agreeableness", "conscient
 JOB_TRAITS = ["Neuroticism", "Extraversion", "Openness", "Agreeableness", "Conscientiousness"]
 TOP_N = 3
 SIMILARITY_MODE = "centered"
-PROFILE_PATH = "../dataset/Profile_Weighed_n=50.xlsx"
+PROFILE_PATH = os.path.join(DATASETS_DIR, "Profile_Weighed_n=50.xlsx")
 
 OCEAN = ["extraversion", "neuroticism", "agreeableness", "conscientiousness", "openness"]
 SEQ_LEN = {"audio": 15, "visual": 30}
 FEAT_DIM = {"audio": 128, "visual": 4096}
+MIN_DURATION_SEC = 15.0
+DURATION_EPS = 0.05
 
 
 def load_fusion_weights(path=FUSION_WEIGHTS_PATH):
@@ -237,6 +245,113 @@ def extract_visual_features(video_path):
     return vid_to_vec(video_path)
 
 
+def get_video_duration(video_path):
+    """Return duration in seconds via ffprobe, falling back to PyAV."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nk=1:nw=1",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        value = proc.stdout.strip()
+        if value:
+            duration = float(value)
+            if duration > 0:
+                return duration
+    except (FileNotFoundError, subprocess.CalledProcessError, ValueError):
+        pass
+
+    try:
+        import av
+
+        container = av.open(video_path)
+        try:
+            if container.duration is not None:
+                duration = float(container.duration) / 1_000_000.0
+                if duration > 0:
+                    return duration
+        finally:
+            container.close()
+    except Exception:
+        pass
+
+    raise ValueError("Could not determine video duration.")
+
+
+def _trim_video(video_path, seconds=MIN_DURATION_SEC):
+    """Trim a video to `seconds` and return (trimmed_path, temp_dir)."""
+    temp_dir = tempfile.mkdtemp(prefix="aiview_trim_")
+    output_path = os.path.join(temp_dir, "trimmed.mp4")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                video_path,
+                "-t",
+                str(seconds),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                output_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except FileNotFoundError:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise RuntimeError("ffmpeg not found; required to trim videos.")
+    except subprocess.CalledProcessError as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        detail = (exc.stderr or "").strip().splitlines()
+        detail = detail[-1] if detail else "unknown ffmpeg error"
+        raise ValueError(f"Failed to trim video to {seconds:.0f} seconds: {detail}") from exc
+    return output_path, temp_dir
+
+
+def preprocess_video(video_path):
+    """Validate duration, trim to 15 seconds when needed, then extract features."""
+    duration = get_video_duration(video_path)
+    if duration < MIN_DURATION_SEC - DURATION_EPS:
+        raise ValueError(
+            f"Video is less than 15 seconds ({duration:.2f}s). Minimum is 15 seconds."
+        )
+
+    process_path = video_path
+    temp_dir = None
+    if duration > MIN_DURATION_SEC + DURATION_EPS:
+        process_path, temp_dir = _trim_video(video_path, MIN_DURATION_SEC)
+
+    try:
+        audio_feat = extract_audio_features(process_path)
+        visual_feat = extract_visual_features(process_path)
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    return audio_feat, visual_feat
+
+
 def _pad_trim(arr, seq_len, feat_dim):
     if len(arr) >= seq_len:
         return arr[:seq_len]
@@ -328,10 +443,8 @@ class PersonalityPredictor:
         return model.predict(x, verbose=0)[0]
 
     def predict(self, video_path):
-        print("extracting audio features ...")
-        audio_feat = extract_audio_features(video_path)
-        print("extracting visual features ...")
-        visual_feat = extract_visual_features(video_path)
+        print("preprocessing video ...")
+        audio_feat, visual_feat = preprocess_video(video_path)
 
         print("predicting audio")
         audio = self._predict(self.audio_model, audio_feat)
@@ -443,7 +556,11 @@ def main(argv=None):
         return 1
 
     predictor = warmup()
-    result = predictor.predict(video)
+    try:
+        result = predictor.predict(video)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        return 1
     header = f"{'trait':<18}" + "".join(f"{m:>9}" for m in ("audio", "visual", "fused"))
     print("\n" + header)
     print("-" * len(header))

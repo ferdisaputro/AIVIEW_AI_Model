@@ -22,10 +22,11 @@ from personality_detector import (
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(APP_DIR)
-PROFILE_PATH = os.path.join(PROJECT_ROOT, "dataset", "Profile_Weighed_n=50.xlsx")
+DATASETS_DIR = os.path.join(PROJECT_ROOT, "datasets")
+FIRST_IMPRESSIONS_DIR = os.path.join(DATASETS_DIR, "first-impressions")
+PROFILE_PATH = os.path.join(DATASETS_DIR, "Profile_Weighed_n=50.xlsx")
 ANNOTATION_PATH = os.path.join(
-    os.path.dirname(PROJECT_ROOT),
-    "first-impressions",
+    FIRST_IMPRESSIONS_DIR,
     "annotations",
     "train-annotation",
     "annotation_training.pkl",
@@ -178,7 +179,10 @@ def render_table(result):
 def detect(video_path):
     if video_path is None:
         raise gr.Error("Please upload a video file first.")
-    result = get_app_predictor().predict(video_path)
+    try:
+        result = get_app_predictor().predict(video_path)
+    except ValueError as exc:
+        raise gr.Error(str(exc))
     profiles, stats = _load_reference()
     top, _, _ = PersonalityPredictor.recommend_jobs(
         result["fused"], profiles, stats, top_n=TOP_N, mode=SIMILARITY_MODE

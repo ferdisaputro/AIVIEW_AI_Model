@@ -223,3 +223,7 @@ __marimo__/
 
 cuda_13.4.1_linux.run
 wget-log
+
+app_web
+datasets/
+output

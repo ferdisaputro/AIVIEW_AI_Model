@@ -1,0 +1,156 @@
+// =====================================================================
+// AIView - Lite Database Design (DBML for dbdiagram.io)
+// Stack: Gradio app + Python backend. Username/password login only.
+// =====================================================================
+
+Project AIView_Lite {
+  database_type: 'PostgreSQL'
+}
+
+Enum user_role {
+  candidate
+  hr
+}
+
+Enum video_status {
+  queued
+  processing
+  completed
+  failed
+  cancelled
+}
+
+Enum job_stage {
+  preprocessing
+  predicting
+  fusing
+  recommending
+}
+
+Enum position_source {
+  catalog   // copy profile from occupations
+  custom    // custom OCEAN target
+}
+
+Enum decision_tag {
+  none
+  shortlisted
+  on_hold
+  rejected
+}
+
+// ---------------------------------------------------------------------
+// USERS
+// ---------------------------------------------------------------------
+
+Table users {
+  id integer [pk, increment]
+  username varchar(50) [not null, unique]
+  password_hash varchar(255) [not null]
+  full_name varchar(200)
+  role user_role [not null, default: 'candidate']
+  created_at timestamp [not null, default: `now()`]
+}
+
+// ---------------------------------------------------------------------
+// OCCUPATION CATALOG & JOB POSITIONS
+// ---------------------------------------------------------------------
+
+Table occupations {
+  id integer [pk, increment]
+  name varchar(255) [not null]
+  // T-scores (M=50, SD=10) from "Personality Profiles of 263 Occupations"
+  neuroticism decimal(5,2) [not null]
+  extraversion decimal(5,2) [not null]
+  openness decimal(5,2) [not null]
+  agreeableness decimal(5,2) [not null]
+  conscientiousness decimal(5,2) [not null]
+}
+
+Table job_positions {
+  id integer [pk, increment]
+  owner_id integer [not null, ref: > users.id]
+  name varchar(200) [not null]
+  description text
+  source position_source [not null]
+  occupation_id integer [ref: > occupations.id, note: 'Used when source = catalog']
+  // Custom target profile (T-score scale, same as occupations)
+  target_neuroticism decimal(5,2)
+  target_extraversion decimal(5,2)
+  target_openness decimal(5,2)
+  target_agreeableness decimal(5,2)
+  target_conscientiousness decimal(5,2)
+  created_at timestamp [not null, default: `now()`]
+}
+
+// ---------------------------------------------------------------------
+// BATCHES & VIDEOS
+// ---------------------------------------------------------------------
+
+Table batches {
+  id integer [pk, increment]
+  owner_id integer [not null, ref: > users.id]
+  position_id integer [ref: > job_positions.id, note: 'Optional target position']
+  name varchar(200) [not null]
+  created_at timestamp [not null, default: `now()`]
+
+  Note: 'Progress counts (done/failed/queued) are computed from videos.status, not stored.'
+}
+
+Table videos {
+  id integer [pk, increment]
+  owner_id integer [not null, ref: > users.id]
+  batch_id integer [ref: > batches.id, note: 'NULL for candidate self-uploads']
+  filename varchar(255) [not null]
+  file_path varchar(500) [not null]
+  duration_seconds decimal(6,2)
+  // Candidate info (HR batches)
+  candidate_name varchar(200)
+  candidate_email varchar(255)
+  decision decision_tag [not null, default: 'none']
+  notes text
+  // Processing state (single worker queue, no separate jobs table)
+  status video_status [not null, default: 'queued']
+  stage job_stage
+  error_code varchar(50) [note: 'e.g. NO_FACE_DETECTED, NO_AUDIO, VIDEO_CORRUPT']
+  error_message text
+  attempts smallint [not null, default: 0]
+  created_at timestamp [not null, default: `now()`]
+  finished_at timestamp
+
+  Indexes {
+    (owner_id, status)
+    (batch_id, status)
+  }
+}
+
+// ---------------------------------------------------------------------
+// RESULTS
+// ---------------------------------------------------------------------
+
+Table results {
+  id integer [pk, increment]
+  video_id integer [not null, unique, ref: - videos.id]
+  model_version varchar(20) [not null]
+  used_audio boolean [not null, default: true, note: 'false => visual-only result']
+  // OCEAN predictions, 0-1 (Likert Low/Medium/High derived in app code)
+  openness decimal(5,4) [not null]
+  conscientiousness decimal(5,4) [not null]
+  extraversion decimal(5,4) [not null]
+  agreeableness decimal(5,4) [not null]
+  neuroticism decimal(5,4) [not null]
+  quality_flags varchar(255) [note: 'Comma-separated, e.g. LOW_LIGHT,MULTIPLE_FACES']
+  created_at timestamp [not null, default: `now()`]
+}
+
+Table result_occupations {
+  id integer [pk, increment]
+  result_id integer [not null, ref: > results.id]
+  occupation_id integer [not null, ref: > occupations.id]
+  rank smallint [not null]
+  similarity decimal(6,5) [not null, note: 'Cosine similarity 0-1']
+
+  Indexes {
+    (result_id, rank) [unique]
+  }
+}

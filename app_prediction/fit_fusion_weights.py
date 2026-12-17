@@ -18,9 +18,9 @@ import numpy as np
 from personality_detector import FUSION_WEIGHTS_PATH, OCEAN, PersonalityPredictor, fuse_scores
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROJECT_ROOT = os.path.dirname(APP_ROOT)
-DEFAULT_FEATURES_ROOT = os.path.join(PROJECT_ROOT, "output")
-DEFAULT_ANNOTATIONS_DIR = os.path.join(PROJECT_ROOT, "first-impressions", "annotations")
+DATASETS_DIR = os.path.join(APP_ROOT, "datasets")
+DEFAULT_FEATURES_ROOT = os.path.join(APP_ROOT, "output")
+DEFAULT_ANNOTATIONS_DIR = os.path.join(DATASETS_DIR, "first-impressions", "annotations")
 ANNOTATION_FILES = {
     "train": "annotation_training.pkl",
     "val": "annotation_validation.pkl",
